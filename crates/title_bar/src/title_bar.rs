@@ -178,7 +178,11 @@ fn apply_title_bar_visibility(
     } else if workspace.titlebar_item().is_none() {
         let multi_workspace = workspace.multi_workspace().cloned();
         let item = cx.new(|cx| TitleBar::new("title-bar", workspace, multi_workspace, window, cx));
-        workspace.set_titlebar_item(AnyView::from(item), window, cx);
+        if cfg!(target_os = "macos") && option_env!("ZED_USE_CROSS_PLATFORM_MENU").is_none() {
+            workspace.set_titlebar_item_with_tabs(AnyView::from(item), window, cx);
+        } else {
+            workspace.set_titlebar_item(AnyView::from(item), window, cx);
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -242,6 +246,11 @@ impl Render for TitleBar {
         let is_git_enabled = ProjectSettings::get_global(cx).git.enabled.status;
 
         let show_menus = show_menus(cx);
+        let tabs = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).titlebar_tab_pane(window, cx).cloned())
+            .and_then(|pane| pane.update(cx, |pane, cx| pane.render_titlebar_tabs(window, cx)));
 
         let mut children = <ArrayVec<_, 5>>::new();
 
@@ -319,8 +328,17 @@ impl Render for TitleBar {
 
         children.push(
             h_flex()
+                .id("titlebar-project-controls")
                 .h_full()
                 .gap_0p5()
+                .when(tabs.is_some(), |controls| {
+                    let fraction = if window.viewport_size().width < window.rem_size() * 45. {
+                        0.20
+                    } else {
+                        0.30
+                    };
+                    controls.max_w(relative(fraction)).overflow_x_scroll()
+                })
                 .map(|title_bar| {
                     let mut render_project_items = title_bar_settings.show_branch_name
                         || title_bar_settings.show_project_items;
@@ -362,7 +380,26 @@ impl Render for TitleBar {
                 .into_any_element(),
         );
 
-        children.push(self.render_collaborator_list(window, cx).into_any_element());
+        if let Some(tabs) = tabs {
+            children.push(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .when(ActiveCall::global(cx).read(cx).room().is_some(), |row| {
+                        row.child(
+                            div()
+                                .max_w(relative(0.2))
+                                .child(self.render_collaborator_list(window, cx)),
+                        )
+                    })
+                    .child(tabs)
+                    // Leave a native drag target even with a completely full strip.
+                    .child(div().w_8().flex_none().h(platform_title_bar_height(window)))
+                    .into_any_element(),
+            );
+        } else {
+            children.push(self.render_collaborator_list(window, cx).into_any_element());
+        }
 
         if title_bar_settings.show_onboarding_banner {
             if let Some(banner) = &self.banner {
@@ -1231,6 +1268,158 @@ mod tests {
     };
     use platform_title_bar::SidebarWindowControls;
     use settings::{SidebarSide, TitleBarVisibility};
+
+    #[cfg(target_os = "macos")]
+    fn add_tabs(
+        workspace: &Entity<Workspace>,
+        count: usize,
+        cx: &mut VisualTestContext,
+    ) -> Entity<workspace::Pane> {
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            for index in 0..count {
+                let item = cx.new(|cx| {
+                    workspace::item::test::TestItem::new(cx).with_label(&format!("file-{index}.rs"))
+                });
+                workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+            }
+            workspace.active_pane().clone()
+        });
+        cx.run_until_parked();
+        pane
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_compact_tabs_layout_and_interactions(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        cx.simulate_resize(gpui::size(px(1200.), px(700.)));
+        let pane = add_tabs(&workspace, 3, cx);
+        let bar = cx
+            .debug_bounds("compact-tab-bar")
+            .expect("title bar should host the editor tabs");
+        let first = cx.debug_bounds("TAB-0").expect("first tab");
+        let last = cx.debug_bounds("TAB-2").expect("last tab");
+        let titlebar_height = cx.update(|window, _| platform_title_bar_height(window));
+        assert_eq!(bar.top(), px(0.));
+        assert_eq!(bar.size.height, titlebar_height);
+        assert!(first.left() >= px(ui::utils::TRAFFIC_LIGHT_PADDING));
+        assert!(first.top() > bar.top() && first.bottom() < bar.bottom());
+        assert!((last.size.width - first.size.width).abs() <= px(1.));
+        assert!(bar.right() + px(24.) <= px(1200.));
+        assert!(cx.debug_bounds("pane-tab-bar").is_none());
+
+        cx.simulate_click(first.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 0);
+        let active = cx.debug_bounds("TAB-0").expect("active tab");
+        assert_eq!(first, active);
+
+        cx.simulate_mouse_down(
+            first.center(),
+            MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        cx.simulate_mouse_move(last.center(), MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(last.center(), MouseButton::Left, gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.active_item_index()), 2);
+
+        cx.simulate_mouse_down(
+            last.center(),
+            MouseButton::Middle,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            last.center(),
+            MouseButton::Middle,
+            gpui::Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 2);
+
+        cx.simulate_resize(gpui::size(px(760.), px(500.)));
+        add_tabs(&workspace, 12, cx);
+        let active = cx.debug_bounds("TAB-13").expect("new active tab");
+        let bar = cx.debug_bounds("compact-tab-bar").expect("compact strip");
+        let plus = cx.debug_bounds("ICON-Plus").expect("new tab button");
+        assert!(active.left() >= bar.left() && active.right() <= plus.left());
+        assert!(active.size.width > px(0.) && active.size.width < first.size.width);
+        cx.simulate_mouse_move(active.center(), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        let close = cx
+            .debug_bounds("ICON-Close")
+            .expect("close button on hover");
+        assert!(active.contains(&close.center()));
+        cx.simulate_click(close.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.items_len()), 13);
+
+        cx.simulate_resize(gpui::size(px(540.), px(500.)));
+        cx.run_until_parked();
+        let active = cx.debug_bounds("TAB-12").expect("active tab after resize");
+        let plus = cx.debug_bounds("ICON-Plus").expect("new tab after resize");
+        assert!(
+            active.left() >= px(ui::utils::TRAFFIC_LIGHT_PADDING) && active.right() <= plus.left(),
+            "tab {active:?} vs plus {plus:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_compact_tabs_fall_back_without_duplication(cx: &mut TestAppContext) {
+        let (workspace, cx) = init_test(TitleBarVisibility::Always, cx).await;
+        cx.simulate_resize(gpui::size(px(1050.), px(600.)));
+        let pane = add_tabs(&workspace, 2, cx);
+        let assert_tabs = |cx: &mut VisualTestContext, compact: bool, local: bool| {
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("compact-tab-bar").is_some(), compact);
+            assert_eq!(cx.debug_bounds("pane-tab-bar").is_some(), local);
+        };
+        assert_tabs(cx, true, false);
+        cx.dispatch_action(workspace::ToggleZoom);
+        assert_tabs(cx, true, false);
+        cx.dispatch_action(workspace::ToggleZoom);
+        assert_tabs(cx, true, false);
+        cx.simulate_resize(gpui::size(px(540.), px(350.)));
+        assert_tabs(cx, true, false);
+        cx.simulate_resize(gpui::size(px(420.), px(350.)));
+        assert_tabs(cx, false, true);
+        cx.simulate_resize(gpui::size(px(1050.), px(600.)));
+        assert_tabs(cx, true, false);
+        set_visibility(Some(TitleBarVisibility::Never), cx);
+        assert_tabs(cx, false, true);
+        set_visibility(Some(TitleBarVisibility::Always), cx);
+        assert_tabs(cx, true, false);
+
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.tab_bar.get_or_insert_default().show = Some(false);
+            });
+        });
+        assert_tabs(cx, false, false);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let tabs = settings.tab_bar.get_or_insert_default();
+                tabs.show = Some(true);
+                tabs.show_pinned_tabs_in_separate_row = Some(true);
+            });
+        });
+        assert_tabs(cx, true, false);
+        cx.dispatch_action(workspace::TogglePinTab);
+        assert_tabs(cx, false, true);
+        assert!(cx.debug_bounds("pinned_tabs_row").is_some());
+        cx.dispatch_action(workspace::TogglePinTab);
+        assert_tabs(cx, true, false);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_and_move(pane, workspace::SplitDirection::Right, window, cx);
+        });
+        assert_tabs(cx, false, true);
+        cx.dispatch_action(workspace::JoinAll);
+        assert_tabs(cx, true, false);
+    }
 
     #[gpui::test]
     async fn test_title_bar_visibility(cx: &mut TestAppContext) {

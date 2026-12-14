@@ -7,6 +7,7 @@ use crate::prelude::*;
 #[derive(IntoElement, RegisterComponent)]
 pub struct TabBar {
     id: ElementId,
+    compact: bool,
     start_children: SmallVec<[AnyElement; 2]>,
     children: SmallVec<[AnyElement; 2]>,
     end_children: SmallVec<[AnyElement; 2]>,
@@ -17,11 +18,17 @@ impl TabBar {
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
             id: id.into(),
+            compact: false,
             start_children: SmallVec::new(),
             children: SmallVec::new(),
             end_children: SmallVec::new(),
             scroll_handle: None,
         }
+    }
+
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
@@ -90,9 +97,39 @@ impl ParentElement for TabBar {
 }
 
 impl RenderOnce for TabBar {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.compact {
+            let controls = |children| h_flex().flex_none().gap_1().px_1().children(children);
+            return h_flex()
+                .id(self.id)
+                .debug_selector(|| "compact-tab-bar".into())
+                .group("tab_bar")
+                .flex_1()
+                .min_w_0()
+                .h(crate::utils::platform_title_bar_height(window))
+                .overflow_hidden()
+                // Don't let tab drags or double clicks move or zoom the window.
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(!self.start_children.is_empty(), |bar| {
+                    bar.child(controls(self.start_children))
+                })
+                .child(
+                    h_flex()
+                        .id("tabs")
+                        .role(gpui::Role::TabList)
+                        .aria_label("Editor tabs")
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_hidden()
+                        .children(self.children),
+                )
+                .when(!self.end_children.is_empty(), |bar| {
+                    bar.child(controls(self.end_children))
+                });
+        }
         div()
             .id(self.id)
+            .debug_selector(|| "pane-tab-bar".into())
             .group("tab_bar")
             .flex()
             .flex_none()

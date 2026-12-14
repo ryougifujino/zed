@@ -428,7 +428,7 @@ pub struct Pane {
             &mut Context<Pane>,
         ) -> (Option<AnyElement>, Option<AnyElement>),
     >,
-    render_tab_bar: Rc<dyn Fn(&mut Pane, &mut Window, &mut Context<Pane>) -> AnyElement>,
+    render_tab_bar: Option<Rc<dyn Fn(&mut Pane, &mut Window, &mut Context<Pane>) -> AnyElement>>,
     show_tab_bar_buttons: bool,
     max_tabs: Option<NonZeroUsize>,
     use_max_tabs: bool,
@@ -604,7 +604,7 @@ impl Pane {
             should_display_tab_bar: Rc::new(|_, cx| TabBarSettings::get_global(cx).show),
             should_display_welcome_page: false,
             render_tab_bar_buttons: Rc::new(default_render_tab_bar_buttons),
-            render_tab_bar: Rc::new(Self::render_tab_bar),
+            render_tab_bar: None,
             show_tab_bar_buttons: TabBarSettings::get_global(cx).show_tab_bar_buttons,
             display_nav_history_buttons: Some(
                 TabBarSettings::get_global(cx).show_nav_history_buttons,
@@ -852,7 +852,7 @@ impl Pane {
     where
         F: 'static + Fn(&mut Pane, &mut Window, &mut Context<Pane>) -> AnyElement,
     {
-        self.render_tab_bar = Rc::new(render);
+        self.render_tab_bar = Some(Rc::new(render));
         cx.notify();
     }
 
@@ -1503,8 +1503,8 @@ impl Pane {
     }
 
     fn update_active_tab(&mut self, index: usize) {
+        self.suppress_scroll = false;
         if !self.is_tab_pinned(index) {
-            self.suppress_scroll = false;
             self.tab_bar_scroll_handle
                 .scroll_to_item(index - self.pinned_tab_count);
         }
@@ -2853,6 +2853,7 @@ impl Pane {
         ix: usize,
         item: &dyn ItemHandle,
         detail: usize,
+        compact: bool,
         focus_handle: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Pane>,
@@ -2870,7 +2871,7 @@ impl Pane {
                 preview: is_preview,
                 deemphasized: !self.has_focus(window, cx),
                 max_title_len: None,
-                truncate_title_middle: false,
+                truncate_title_middle: compact,
             },
             window,
             cx,
@@ -2920,6 +2921,14 @@ impl Pane {
         let capability = item.capability(cx);
         let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
         let tab = Tab::new(ix)
+            .when(compact, |tab| {
+                tab.compact()
+                    .role(gpui::Role::Tab)
+                    .aria_selected(is_active)
+                    .aria_label(item.tab_content_text(detail, cx))
+                    .tab_index(0)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            })
             .position(if is_first_item {
                 TabPosition::First
             } else if is_last_item {
@@ -3067,6 +3076,7 @@ impl Pane {
             .child(
                 h_flex()
                     .id(("pane-tab-content", ix))
+                    .when(compact, |content| content.min_w_0().overflow_hidden())
                     .gap_1()
                     .children(if let Some(icon) = icon {
                         Some(icon)
@@ -3479,7 +3489,30 @@ impl Pane {
             })
     }
 
-    fn render_tab_bar(&mut self, window: &mut Window, cx: &mut Context<Pane>) -> AnyElement {
+    fn can_use_titlebar_tabs(&self, cx: &App) -> bool {
+        self.render_tab_bar.is_none()
+            && !(TabBarSettings::get_global(cx).show_pinned_tabs_in_separate_row
+                && self.pinned_tab_count > 0
+                && self.pinned_tab_count < self.items.len())
+    }
+
+    pub fn render_titlebar_tabs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        (self.active_item().is_some()
+            && self.can_use_titlebar_tabs(cx)
+            && (self.should_display_tab_bar)(window, cx))
+        .then(|| self.render_tab_bar(true, window, cx))
+    }
+
+    fn render_tab_bar(
+        &mut self,
+        compact: bool,
+        window: &mut Window,
+        cx: &mut Context<Pane>,
+    ) -> AnyElement {
         if self.workspace.upgrade().is_none() {
             return gpui::Empty.into_any();
         }
@@ -3538,8 +3571,33 @@ impl Pane {
             .enumerate()
             .zip(tab_details(&self.items, window, cx))
             .map(|((ix, item), detail)| {
-                self.render_tab(ix, &**item, detail, &focus_handle, window, cx)
-                    .into_any_element()
+                let tab = self.render_tab(ix, &**item, detail, compact, &focus_handle, window, cx);
+                if compact {
+                    // The context menu owns the outer layout node, so size its
+                    // wrapper, not just the tab inside its trigger.
+                    let between_inactive_tabs =
+                        ix > 0 && ix != self.active_item_index && ix - 1 != self.active_item_index;
+                    div()
+                        .relative()
+                        .w(rems(18.))
+                        .min_w(rems(7.))
+                        .px_0p5()
+                        .when(between_inactive_tabs, |wrapper| {
+                            wrapper.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top_1p5()
+                                    .bottom_1p5()
+                                    .w_px()
+                                    .bg(cx.theme().colors().border),
+                            )
+                        })
+                        .child(tab)
+                        .into_any_element()
+                } else {
+                    tab.into_any_element()
+                }
             })
             .collect::<Vec<_>>();
         let tab_count = tab_items.len();
@@ -3552,6 +3610,24 @@ impl Pane {
                 tab_count
             );
             self.pinned_tab_count = tab_count;
+        }
+        if compact {
+            // The title bar scrolls pinned and ordinary tabs as a single strip.
+            // Unlike the pane-local scroller, its indices include the pins.
+            if !self.suppress_scroll {
+                self.tab_bar_scroll_handle
+                    .scroll_to_item(self.active_item_index);
+            }
+            return self
+                .configure_tab_bar_start(
+                    TabBar::new("titlebar-tabs").compact(),
+                    navigate_backward,
+                    navigate_forward,
+                    window,
+                    cx,
+                )
+                .child(self.render_scrollable_tabs(tab_items, tab_count, cx))
+                .into_any_element();
         }
         let unpinned_tabs = tab_items.split_off(self.pinned_tab_count);
         let pinned_tabs = tab_items;
@@ -3646,7 +3722,7 @@ impl Pane {
                             .border_color(cx.theme().colors().border)
                     })
             }))
-            .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx));
+            .child(self.render_scrollable_tabs(unpinned_tabs, tab_count, cx));
         tab_bar.into_any_element()
     }
 
@@ -3682,7 +3758,7 @@ impl Pane {
             .flex_none()
             .child(pinned_tab_bar)
             .child(
-                TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
+                TabBar::new("unpinned_tab_bar").child(self.render_scrollable_tabs(
                     unpinned_tabs,
                     tab_count,
                     cx,
@@ -3691,9 +3767,9 @@ impl Pane {
             .into_any_element()
     }
 
-    fn render_unpinned_tabs_container(
+    fn render_scrollable_tabs(
         &mut self,
-        unpinned_tabs: Vec<AnyElement>,
+        tabs: Vec<AnyElement>,
         tab_count: usize,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement {
@@ -3705,7 +3781,7 @@ impl Pane {
             .on_scroll(cx.listener(|this, _, _, _| {
                 this.suppress_scroll = true;
             }))
-            .children(unpinned_tabs)
+            .children(tabs)
             .child(self.render_tab_bar_drop_target(tab_count, cx))
     }
 
@@ -4433,8 +4509,12 @@ impl Render for Pane {
             .read(cx)
             .contribute_context(&mut key_context, cx);
 
-        let should_display_tab_bar = self.should_display_tab_bar.clone();
-        let display_tab_bar = should_display_tab_bar(window, cx);
+        let display_tab_bar = self.active_item().is_some()
+            && (self.should_display_tab_bar)(window, cx)
+            && !(self.can_use_titlebar_tabs(cx)
+                && self.workspace.upgrade().is_some_and(|workspace| {
+                    workspace.read(cx).titlebar_tab_pane(window, cx) == Some(&cx.entity())
+                }));
         let Some(project) = self.project.upgrade() else {
             return div().track_focus(&self.focus_handle(cx));
         };
@@ -4606,8 +4686,12 @@ impl Render for Pane {
                     cx.propagate();
                 }
             }))
-            .when(self.active_item().is_some() && display_tab_bar, |pane| {
-                pane.child((self.render_tab_bar.clone())(self, window, cx))
+            .when(display_tab_bar, |pane| {
+                pane.child(if let Some(render) = self.render_tab_bar.clone() {
+                    render(self, window, cx)
+                } else {
+                    self.render_tab_bar(false, window, cx)
+                })
             })
             .child({
                 let has_worktrees = project.read(cx).visible_worktrees(cx).next().is_some();

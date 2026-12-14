@@ -1716,6 +1716,7 @@ pub struct Workspace {
     pub(crate) modal_layer: Entity<ModalLayer>,
     toast_layer: Entity<ToastLayer>,
     titlebar_item: Option<AnyView>,
+    titlebar_hosts_tabs: bool,
     window_tabs_item: Option<AnyView>,
     titlebar_focus_handle: FocusHandle,
     region_focus_handles: RegionFocusHandles,
@@ -2234,6 +2235,7 @@ impl Workspace {
             modal_layer,
             toast_layer,
             titlebar_item: None,
+            titlebar_hosts_tabs: false,
             window_tabs_item: None,
             titlebar_focus_handle: cx.focus_handle(),
             region_focus_handles: RegionFocusHandles::new(cx),
@@ -3550,11 +3552,44 @@ impl Workspace {
 
     pub fn set_titlebar_item(&mut self, item: AnyView, _: &mut Window, cx: &mut Context<Self>) {
         self.titlebar_item = Some(item);
+        self.titlebar_hosts_tabs = false;
         cx.notify();
+    }
+
+    pub fn set_titlebar_item_with_tabs(
+        &mut self,
+        item: AnyView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_titlebar_item(item, window, cx);
+        self.titlebar_hosts_tabs = true;
+    }
+
+    /// A split needs a local strip for each pane. Keep tabs local in narrow
+    /// workspaces too, so title bar controls can never crowd out the active tab.
+    pub fn titlebar_tab_pane(&self, window: &Window, cx: &App) -> Option<&Entity<Pane>> {
+        if !self.titlebar_hosts_tabs || self.zoomed_position.is_some() {
+            return None;
+        }
+        let [pane] = self.panes() else {
+            return None;
+        };
+        let mut width = window.viewport_size().width;
+        if let Some(multi_workspace) = self.multi_workspace().and_then(WeakEntity::upgrade) {
+            let multi_workspace = multi_workspace.read(cx);
+            if multi_workspace.sidebar_render_state(cx).open
+                && let Some(sidebar) = multi_workspace.sidebar()
+            {
+                width -= sidebar.width(cx);
+            }
+        }
+        (width >= window.rem_size() * 32.).then_some(pane)
     }
 
     pub fn clear_titlebar_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.titlebar_item.take().is_some() {
+            self.titlebar_hosts_tabs = false;
             if self.titlebar_focus_handle.contains_focused(window, cx) {
                 window.focus(&self.fallback_focus_handle(window, cx), cx);
             }

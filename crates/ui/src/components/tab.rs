@@ -33,6 +33,7 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    compact: bool,
     position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
@@ -48,12 +49,18 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            compact: false,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
         }
+    }
+
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub fn position(mut self, position: TabPosition) -> Self {
@@ -108,7 +115,7 @@ impl ParentElement for Tab {
 
 impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
-    fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
+    fn render(self, window: &mut Window, cx: &mut App) -> Stateful<Div> {
         let (text_color, tab_bg, _tab_hover_bg, _tab_active_bg) = match self.selected {
             false => (
                 cx.theme().colors().text_muted,
@@ -140,6 +147,40 @@ impl RenderOnce for Tab {
                 TabCloseSide::Start => (end_slot, start_slot),
             }
         };
+
+        if self.compact {
+            let colors = cx.theme().colors();
+            return self
+                .div
+                .w_full()
+                .h(crate::utils::platform_title_bar_height(window) - px(8.))
+                .rounded_full()
+                .cursor_pointer()
+                .when(self.selected, |tab| tab.bg(tab_bg).shadow_sm())
+                .when(!self.selected, |tab| {
+                    tab.hover(|style| style.bg(colors.ghost_element_hover))
+                })
+                .active(|style| style.bg(colors.ghost_element_active))
+                .focus_visible(|style| style.border_1().border_color(colors.border_focused))
+                .child(
+                    h_flex()
+                        .group("")
+                        .size_full()
+                        .px_2()
+                        .gap_1()
+                        .text_color(text_color)
+                        .child(start_slot.flex_none())
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .justify_center()
+                                .overflow_hidden()
+                                .children(self.children),
+                        )
+                        .child(end_slot.flex_none()),
+                );
+        }
 
         self.div
             .h(Tab::container_height(cx))
