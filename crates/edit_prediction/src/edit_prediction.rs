@@ -977,7 +977,12 @@ impl EditPredictionStore {
     }
 
     pub fn new(client: Arc<Client>, user_store: Entity<UserStore>, cx: &mut Context<Self>) -> Self {
-        let llm_token = global_llm_token(cx);
+        // Independent prediction providers still share this store in the local editor.
+        let llm_token = if client.accounts_enabled() {
+            global_llm_token(cx)
+        } else {
+            LlmApiToken::default()
+        };
         let legacy_data_collection_enabled = Self::load_legacy_data_collection_enabled(cx);
 
         let (reject_tx, reject_rx) = mpsc::unbounded();
