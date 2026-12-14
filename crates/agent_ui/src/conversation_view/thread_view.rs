@@ -2704,8 +2704,7 @@ impl ThreadView {
                 ThreadError::ZedPaymentRequired => (
                     "payment_required",
                     None,
-                    "You reached your free usage limit. Upgrade to Zed Pro for more prompts."
-                        .into(),
+                    "Zed-hosted models are unavailable. Configure another provider.".into(),
                 ),
                 ThreadError::Refusal => {
                     let model_or_agent_name = self.current_model_name(cx);
@@ -8547,6 +8546,9 @@ impl ThreadView {
     fn is_thread_feedback_enabled(&self, cx: &App) -> bool {
         util::maybe!({
             let project = self.thread.read(cx).project().read(cx);
+            if !project.client().accounts_enabled() {
+                return false;
+            }
             let user_store = project.user_store();
             if let Some(configuration) = user_store.read(cx).current_organization_configuration() {
                 if !configuration.is_agent_thread_feedback_enabled {
@@ -13170,47 +13172,13 @@ impl ThreadView {
 
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
-            "You reached your free usage limit. Upgrade to Zed Pro for more prompts.";
-        const DELTA_PLAN_ERROR_MESSAGE: &str =
-            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.";
-
-        let is_on_delta_plan = matches!(
-            self.thread
-                .read(cx)
-                .project()
-                .read(cx)
-                .user_store()
-                .read(cx)
-                .plan(),
-            Some(cloud_api_types::Plan::DeltaTrial | cloud_api_types::Plan::DeltaPayAsYouGo)
-        );
-        let (message, action) = if is_on_delta_plan {
-            (
-                DELTA_PLAN_ERROR_MESSAGE,
-                Button::new("manage_subscription", "Manage Subscription")
-                    .label_size(LabelSize::Small)
-                    .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.clear_thread_error(cx);
-                        cx.open_url(&zed_urls::account_url(cx));
-                    }))
-                    .into_any_element(),
-            )
-        } else {
-            (ERROR_MESSAGE, self.upgrade_button(cx).into_any_element())
-        };
-
+            "Zed-hosted models are unavailable. Configure another provider.";
         Callout::new()
             .severity(Severity::Error)
             .icon(IconName::XCircle)
-            .title("Free Usage Exceeded")
-            .description(message)
-            .actions_slot(
-                h_flex()
-                    .gap_0p5()
-                    .child(action)
-                    .child(self.create_copy_button(message)),
-            )
+            .title("Model Unavailable")
+            .description(ERROR_MESSAGE)
+            .actions_slot(self.open_llm_providers_settings_button(cx))
             .dismiss_action(self.dismiss_error_button(cx))
     }
 
@@ -13372,18 +13340,6 @@ impl ThreadView {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.clear_thread_error(cx);
                 window.dispatch_action(NewThread.boxed_clone(), cx);
-            }))
-    }
-
-    fn upgrade_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        Button::new("upgrade", "Upgrade")
-            .label_size(LabelSize::Small)
-            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
-            .on_click(cx.listener({
-                move |this, _, _, cx| {
-                    this.clear_thread_error(cx);
-                    cx.open_url(&zed_urls::upgrade_to_zed_pro_url(cx));
-                }
             }))
     }
 

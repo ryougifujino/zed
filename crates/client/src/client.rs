@@ -26,7 +26,7 @@ use futures::{
     future::BoxFuture,
     stream::BoxStream,
 };
-use gpui::{App, AsyncApp, Entity, Global, Task, TaskExt, WeakEntity, actions};
+use gpui::{App, AsyncApp, Entity, Global, Task, TaskExt, WeakEntity};
 use http_client::{HttpClient, HttpClientWithUrl, http, read_proxy_from_env};
 use parking_lot::{Mutex, RwLock};
 use postage::watch;
@@ -83,18 +83,6 @@ pub static ZED_ALWAYS_ACTIVE: LazyLock<bool> =
 pub const INITIAL_RECONNECTION_DELAY: Duration = Duration::from_millis(500);
 pub const MAX_RECONNECTION_DELAY: Duration = Duration::from_secs(30);
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
-
-actions!(
-    client,
-    [
-        /// Signs in to Zed account.
-        SignIn,
-        /// Signs out of Zed account.
-        SignOut,
-        /// Reconnects to the collaboration server.
-        Reconnect
-    ]
-);
 
 #[derive(Deserialize, RegisterSetting)]
 pub struct ClientSettings {
@@ -159,48 +147,20 @@ impl Settings for ProxySettings {
     }
 }
 
-pub fn init(client: &Arc<Client>, cx: &mut App) {
-    let client = Arc::downgrade(client);
-    cx.on_action({
-        let client = client.clone();
-        move |_: &SignIn, cx| {
-            if let Some(client) = client.upgrade() {
-                cx.spawn(async move |cx| client.sign_in_with_optional_connect(true, cx).await)
-                    .detach_and_log_err(cx);
-            }
-        }
-    })
-    .on_action({
-        let client = client.clone();
-        move |_: &SignOut, cx| {
-            if let Some(client) = client.upgrade() {
-                cx.spawn(async move |cx| {
-                    client.sign_out(cx).await;
-                })
-                .detach();
-            }
-        }
-    })
-    .on_action({
-        let client = client;
-        move |_: &Reconnect, cx| {
-            if let Some(client) = client.upgrade() {
-                cx.spawn(async move |cx| {
-                    client.reconnect(cx);
-                })
-                .detach();
-            }
-        }
-    });
-}
-
 pub type MessageToClientHandler = Box<dyn Fn(&MessageToClient, &mut App) + Send + Sync + 'static>;
 
 struct GlobalClient(Arc<Client>);
 
 impl Global for GlobalClient {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountMode {
+    Disabled,
+    Enabled,
+}
+
 pub struct Client {
+    account_mode: AccountMode,
     id: AtomicU64,
     peer: Arc<Peer>,
     http: Arc<HttpClientWithUrl>,
@@ -554,7 +514,17 @@ impl Client {
         http: Arc<HttpClientWithUrl>,
         cx: &mut App,
     ) -> Arc<Self> {
+        Self::new_with_mode(clock, http, AccountMode::Enabled, cx)
+    }
+
+    fn new_with_mode(
+        clock: Arc<dyn SystemClock>,
+        http: Arc<HttpClientWithUrl>,
+        account_mode: AccountMode,
+        cx: &mut App,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            account_mode,
             id: AtomicU64::new(0),
             peer: Peer::new(0),
             telemetry: Telemetry::new(clock, http.clone(), cx),
@@ -576,13 +546,26 @@ impl Client {
     }
 
     pub fn production(cx: &mut App) -> Arc<Self> {
+        Self::with_system_clock(AccountMode::Enabled, cx)
+    }
+
+    /// Local workspaces still use HTTP and credentials for independently configured providers.
+    pub fn local(cx: &mut App) -> Arc<Self> {
+        Self::with_system_clock(AccountMode::Disabled, cx)
+    }
+
+    pub fn accounts_enabled(&self) -> bool {
+        self.account_mode == AccountMode::Enabled
+    }
+
+    fn with_system_clock(account_mode: AccountMode, cx: &mut App) -> Arc<Self> {
         let clock = Arc::new(clock::RealSystemClock);
         let http = Arc::new(HttpClientWithUrl::new_url(
             cx.http_client(),
             &ClientSettings::get_global(cx).server_url,
             cx.http_client().proxy().cloned(),
         ));
-        Self::new(clock, http, cx)
+        Self::new_with_mode(clock, http, account_mode, cx)
     }
 
     pub fn id(&self) -> u64 {
@@ -859,10 +842,12 @@ impl Client {
     }
 
     pub async fn has_credentials(&self, cx: &AsyncApp) -> bool {
-        self.credentials_provider
-            .read_credentials(cx)
-            .await
-            .is_some()
+        self.accounts_enabled()
+            && self
+                .credentials_provider
+                .read_credentials(cx)
+                .await
+                .is_some()
     }
 
     pub async fn sign_in(
@@ -870,6 +855,10 @@ impl Client {
         try_provider: bool,
         cx: &AsyncApp,
     ) -> Result<Credentials> {
+        anyhow::ensure!(
+            self.accounts_enabled(),
+            "Zed accounts are unavailable in the local editor"
+        );
         let is_reauthenticating = if self.status().borrow().is_signed_out() {
             self.set_status(Status::Authenticating, cx);
             false
@@ -1032,6 +1021,10 @@ impl Client {
         try_provider: bool,
         cx: &AsyncApp,
     ) -> Result<()> {
+        anyhow::ensure!(
+            self.accounts_enabled(),
+            "Zed accounts are unavailable in the local editor"
+        );
         // Don't try to sign in again if we're already connected to Collab, as it will temporarily disconnect us.
         if self.status().borrow().is_connected() {
             return Ok(());
@@ -1415,7 +1408,7 @@ impl Client {
         })
     }
 
-    pub fn authenticate_with_browser(self: &Arc<Self>, cx: &AsyncApp) -> Task<Result<Credentials>> {
+    fn authenticate_with_browser(self: &Arc<Self>, cx: &AsyncApp) -> Task<Result<Credentials>> {
         let http = self.http.clone();
         let this = self.clone();
         cx.spawn(async move |cx| {
@@ -1692,6 +1685,9 @@ impl Client {
     }
 
     pub fn reconnect(self: &Arc<Self>, cx: &AsyncApp) {
+        if !self.accounts_enabled() {
+            return;
+        }
         self.peer.teardown();
         self.set_status(Status::ConnectionLost, cx);
     }
@@ -1999,6 +1995,50 @@ mod tests {
             ProxySettings::from_settings(&content).proxy.as_deref(),
             Some("http://127.0.0.1:10809")
         );
+    }
+
+    #[gpui::test]
+    async fn local_editor_never_authenticates_or_reads_zed_credentials(cx: &mut TestAppContext) {
+        use credentials_provider::test_support::FakeCredentialsProvider;
+        use zed_credentials_provider::ZedCredentialsProvider;
+
+        init_test(cx);
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        let client = cx.update(|cx| {
+            cx.set_global(ZedCredentialsProvider(credentials.clone()));
+            Client::local(cx)
+        });
+        client.override_authenticate(|_| panic!("local editor opened a sign-in flow"));
+        client.override_establish_connection(|_, _| panic!("local editor connected to Collab"));
+        let cx = cx.to_async();
+        assert!(!client.has_credentials(&cx).await);
+        assert!(client.sign_in(false, &cx).await.is_err());
+        assert!(
+            client
+                .sign_in_with_optional_connect(true, &cx)
+                .await
+                .is_err()
+        );
+        assert!(client.connect(true, &cx).await.into_response().is_err());
+        client.reconnect(&cx);
+        client.sign_out(&cx).await;
+        assert_eq!(*client.status().borrow(), Status::SignedOut);
+        assert!(client.user_id().is_none());
+        assert!(!client.cloud_client().has_credentials());
+        credentials.assert_reads(&[]);
+
+        let provider = client.credentials_provider();
+        provider
+            .write_credentials("independent-provider", "api", b"test", &cx)
+            .await
+            .expect("store independent provider key");
+        let (_, key) = provider
+            .read_credentials("independent-provider", &cx)
+            .await
+            .expect("read independent provider key")
+            .expect("provider key exists");
+        assert_eq!(key, b"test");
+        credentials.assert_reads(&["independent-provider"]);
     }
 
     #[gpui::test(iterations = 10)]
